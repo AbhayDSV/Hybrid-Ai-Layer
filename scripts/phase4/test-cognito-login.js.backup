@@ -1,0 +1,529 @@
+
+"use strict";
+
+require("dotenv").config({ quiet: true });
+
+const http = require("node:http");
+const crypto = require("node:crypto");
+
+const {
+  CognitoJwtVerifier
+} = require("aws-jwt-verify");
+
+// --------------------------------------------
+// Configuration
+// --------------------------------------------
+
+const required = [
+  "COGNITO_USER_POOL_ID",
+  "COGNITO_CLIENT_ID",
+  "COGNITO_DOMAIN",
+  "COGNITO_REDIRECT_URI"
+];
+
+for (const key of required) {
+  if (!process.env[key]) {
+    throw new Error(`MISSING_CONFIGURATION: ${key}`);
+  }
+}
+
+const HOST = "localhost";
+const PORT = 3000;
+
+const GATEWAY_URL =
+  "http://127.0.0.1:3001/api/mcp/me";
+
+const clientId = process.env.COGNITO_CLIENT_ID;
+const poolId = process.env.COGNITO_USER_POOL_ID;
+const redirectUri = process.env.COGNITO_REDIRECT_URI;
+
+const domain = new URL(process.env.COGNITO_DOMAIN);
+
+if (domain.protocol !== "https:") {
+  throw new Error("COGNITO_DOMAIN_MUST_USE_HTTPS");
+}
+
+if (!/^ap-south-1_[A-Za-z0-9]+$/.test(poolId)) {
+  throw new Error("UNEXPECTED_COGNITO_POOL_ID");
+}
+
+if (
+  redirectUri !==
+  "http://localhost:3000/auth/callback"
+) {
+  throw new Error("UNEXPECTED_DEVELOPMENT_CALLBACK");
+}
+
+const verifier = CognitoJwtVerifier.create({
+  userPoolId: poolId,
+  tokenUse: "access",
+  clientId
+});
+
+const pending = new Map();
+
+// --------------------------------------------
+// Helpers
+// --------------------------------------------
+
+function logStage(stage, details) {
+  if (details) {
+    console.log("P4_OAUTH_STAGE", stage, details);
+  } else {
+    console.log("P4_OAUTH_STAGE", stage);
+  }
+}
+
+function randomValue() {
+  return crypto.randomBytes(32).toString("base64url");
+}
+
+function challenge(value) {
+  return crypto
+    .createHash("sha256")
+    .update(value)
+    .digest("base64url");
+}
+
+function reply(res, status, message) {
+  res.writeHead(status, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff"
+  });
+
+  res.end(message);
+}
+
+function classifyError(error) {
+  const causeCode = String(
+    error?.cause?.code || ""
+  );
+
+  const name = String(error?.name || "Error");
+  const message = String(error?.message || "");
+
+  let category = "UNEXPECTED_ERROR";
+
+  if (
+    causeCode === "ECONNREFUSED" ||
+    causeCode === "ECONNRESET"
+  ) {
+    category = "SERVICE_CONNECTION_FAILED";
+  } else if (
+    causeCode === "ENOTFOUND" ||
+    causeCode === "EAI_AGAIN"
+  ) {
+    category = "DNS_ERROR";
+  } else if (
+    name === "TimeoutError" ||
+    name === "AbortError"
+  ) {
+    category = "REQUEST_TIMEOUT";
+  } else if (
+    /certificate|tls|ssl/i.test(message)
+  ) {
+    category = "TLS_ERROR";
+  } else if (
+    /fetch failed/i.test(message)
+  ) {
+    category = "FETCH_FAILED";
+  } else if (
+    /jwt|token|claim|signature/i.test(name)
+  ) {
+    category = "JWT_VERIFICATION_FAILED";
+  }
+
+  return {
+    name,
+    category,
+    causeCode: causeCode || "none"
+  };
+}
+
+async function fetchWithDiagnostics(url, options, service) {
+  try {
+    return await fetch(url, options);
+  } catch (error) {
+    console.error("P4_NETWORK_DIAGNOSTIC", {
+      service,
+      ...classifyError(error)
+    });
+
+    throw error;
+  }
+}
+
+// --------------------------------------------
+// Cognito login test server
+// --------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  let stage = "REQUEST_RECEIVED";
+
+  try {
+    // Strict local test-server host validation.
+    if (req.headers.host !== `${HOST}:${PORT}`) {
+      return reply(res, 400, "Invalid host");
+    }
+
+    if (req.method !== "GET") {
+      return reply(res, 405, "Method not allowed");
+    }
+
+    const url = new URL(req.url, `http://${HOST}:${PORT}`);
+
+    if (url.pathname === "/login") {
+      stage = "LOGIN_START";
+      logStage(stage);
+
+      const state = randomValue();
+      const codeVerifier = randomValue();
+
+      // Remove expired login attempts.
+      for (const [key, value] of pending) {
+        if (Date.now() - value.createdAt > 300000) {
+          pending.delete(key);
+        }
+      }
+
+      pending.set(state, {
+        codeVerifier,
+        createdAt: Date.now()
+      });
+
+      const authorize = new URL(
+        "/oauth2/authorize",
+        domain
+      );
+
+      authorize.searchParams.set(
+        "response_type",
+        "code"
+      );
+
+      authorize.searchParams.set(
+        "client_id",
+        clientId
+      );
+
+      authorize.searchParams.set(
+        "redirect_uri",
+        redirectUri
+      );
+
+      authorize.searchParams.set(
+        "scope",
+        "openid email"
+      );
+
+      authorize.searchParams.set(
+        "state",
+        state
+      );
+
+      authorize.searchParams.set(
+        "code_challenge",
+        challenge(codeVerifier)
+      );
+
+      authorize.searchParams.set(
+        "code_challenge_method",
+        "S256"
+      );
+
+      authorize.searchParams.set(
+        "prompt",
+        "login"
+      );
+
+      stage = "COGNITO_REDIRECT";
+      logStage(stage);
+
+      res.writeHead(302, {
+        Location: authorize.toString(),
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer"
+      });
+
+      return res.end();
+    }
+
+    if (url.pathname === "/auth/callback") {
+      stage = "CALLBACK_RECEIVED";
+      logStage(stage);
+
+      const state = url.searchParams.get("state");
+      const code = url.searchParams.get("code");
+
+      const attempt = pending.get(state);
+
+      // Prevent authorization-code replay.
+      pending.delete(state);
+
+      if (
+        !attempt ||
+        Date.now() - attempt.createdAt > 300000
+      ) {
+        return reply(
+          res,
+          400,
+          "Invalid or expired OAuth state"
+        );
+      }
+
+      if (url.searchParams.has("error")) {
+        logStage("COGNITO_AUTHORIZATION_DENIED");
+
+        return reply(
+          res,
+          401,
+          "Cognito authorization was denied"
+        );
+      }
+
+      if (!code) {
+        return reply(
+          res,
+          400,
+          "Authorization code missing"
+        );
+      }
+
+      // ----------------------------------------
+      // Step 1: Exchange authorization code
+      // ----------------------------------------
+
+      stage = "TOKEN_EXCHANGE_START";
+      logStage(stage);
+
+      const tokenUrl = new URL(
+        "/oauth2/token",
+        domain
+      );
+
+      const body = new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: attempt.codeVerifier
+      });
+
+      const tokenResponse =
+        await fetchWithDiagnostics(
+          tokenUrl,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type":
+                "application/x-www-form-urlencoded"
+            },
+            body,
+            signal: AbortSignal.timeout(15000)
+          },
+          "COGNITO_TOKEN_ENDPOINT"
+        );
+
+      if (!tokenResponse.ok) {
+        console.error("TOKEN_EXCHANGE_FAILED", {
+          httpStatus: tokenResponse.status
+        });
+
+        return reply(
+          res,
+          401,
+          "Cognito token exchange failed"
+        );
+      }
+
+      // ----------------------------------------
+      // Step 2: Parse token response
+      // ----------------------------------------
+
+      stage = "TOKEN_RESPONSE_PARSE";
+      logStage(stage);
+
+      const tokens = await tokenResponse.json();
+
+      if (
+        typeof tokens.access_token !== "string" ||
+        !tokens.access_token
+      ) {
+        throw new Error("COGNITO_ACCESS_TOKEN_MISSING");
+      }
+
+      logStage("TOKEN_EXCHANGE_SUCCESS");
+
+      // ----------------------------------------
+      // Step 3: Verify Cognito JWT
+      // ----------------------------------------
+
+      stage = "JWT_VERIFICATION_START";
+      logStage(stage);
+
+      const claims = await verifier.verify(
+        tokens.access_token
+      );
+
+      stage = "JWT_VERIFIED";
+      logStage(stage, {
+        tokenUse: claims.token_use,
+        subjectPresent: Boolean(claims.sub)
+      });
+
+      // ----------------------------------------
+      // Step 4: Call Hybrid AI Gateway
+      // ----------------------------------------
+
+      stage = "GATEWAY_REQUEST_START";
+      logStage(stage);
+
+      const gatewayResponse =
+        await fetchWithDiagnostics(
+          GATEWAY_URL,
+          {
+            method: "GET",
+            headers: {
+              Authorization:
+                `Bearer ${tokens.access_token}`
+            },
+            signal: AbortSignal.timeout(10000)
+          },
+          "HYBRID_AI_GATEWAY"
+        );
+
+      stage = "GATEWAY_RESPONSE";
+      logStage(stage, {
+        httpStatus: gatewayResponse.status
+      });
+
+      if (!gatewayResponse.ok) {
+        const status = gatewayResponse.status;
+
+        console.error("MCP_GATEWAY_AUTH_DENIED", {
+          httpStatus: status,
+          category:
+            status === 401
+              ? "TOKEN_REJECTED"
+              : status === 403
+                ? "MEMBERSHIP_DENIED"
+                : status === 404
+                  ? "ROUTE_NOT_FOUND"
+                  : "GATEWAY_ERROR"
+        });
+
+        return reply(
+          res,
+          502,
+          "Cognito token verified, but gateway " +
+          "authentication failed. Check terminal."
+        );
+      }
+
+      // ----------------------------------------
+      // Step 5: Validate gateway identity
+      // ----------------------------------------
+
+      stage = "GATEWAY_IDENTITY_PARSE";
+      logStage(stage);
+
+      const result = await gatewayResponse.json();
+      const identity = result.identity;
+
+      const actorMatches =
+        identity?.actorId === claims.sub;
+
+      const tenantPresent =
+        typeof identity?.tenantId === "string" &&
+        identity.tenantId.length > 0;
+
+      const identityValid =
+        result.success === true &&
+        identity?.authenticated === true &&
+        actorMatches &&
+        tenantPresent;
+
+      if (!identityValid) {
+        console.error("MCP_IDENTITY_MISMATCH", {
+          authenticated:
+            identity?.authenticated === true,
+          actorMatches,
+          tenantPresent
+        });
+
+        return reply(
+          res,
+          502,
+          "Gateway identity validation failed"
+        );
+      }
+
+      // ----------------------------------------
+      // Final success
+      // ----------------------------------------
+
+      stage = "COMPLETE";
+
+      console.log("MCP_GATEWAY_AUTH_TEST", {
+        gatewayStatus: gatewayResponse.status,
+        cognitoVerified: true,
+        actorMatchesCognito: actorMatches,
+        tenantConfigured: tenantPresent,
+        permissions: identity.permissions
+      });
+
+      console.log("COGNITO_LOGIN_TEST_PASSED");
+
+      return reply(
+        res,
+        200,
+        "Cognito login successful.\n" +
+        "JWT verified.\n" +
+        "Gateway authentication successful.\n" +
+        "Employee membership resolved.\n" +
+        "Check your terminal for details."
+      );
+    }
+
+    if (url.pathname === "/") {
+      return reply(
+        res,
+        200,
+        "Cognito development test\n" +
+        "Open http://localhost:3000/login"
+      );
+    }
+
+    return reply(res, 404, "Not found");
+
+  } catch (error) {
+    console.error("COGNITO_LOGIN_TEST_FAILED", {
+      stage,
+      ...classifyError(error)
+    });
+
+    return reply(
+      res,
+      500,
+      "Authentication test failed.\n" +
+      "Check the terminal for the failing stage."
+    );
+  }
+});
+
+server.on("error", error => {
+  console.error("COGNITO_TEST_SERVER_FAILED", {
+    ...classifyError(error)
+  });
+  process.exitCode = 1;
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log("COGNITO_TEST_SERVER_READY");
+  console.log(
+    `Open http://localhost:${PORT}/login`
+  );
+});
